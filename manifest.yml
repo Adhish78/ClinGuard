@@ -1,0 +1,411 @@
+# ==============================================================================
+# ClinGuard Atlassian Forge Manifest
+# ==============================================================================
+# Declares the runtime, permissions, UI Kit resources, storage/connector
+# modules, Rovo QA Officer agent & MCP server, triggers, async queues, and
+# backend function entrypoints exported from `./src/index.ts`.
+#
+# Architectural invariants enforced here (see `./docs/adr/*`):
+# - Zero external egress: no `permissions.external.fetch` block, preserving
+#   "Runs on Atlassian" eligibility (ADR-0002).
+# - Pure UI Kit: all 5 frontend surfaces specify `render: native` (ADR-0004).
+# - Jira-anchored `@forge/sql` store and `@forge/events` serialization (ADR-0001, ADR-0003).
+
+app:
+  id: ari:cloud:ecosystem::app/ae3fe0a4-0943-4d85-8542-ff96b81b0935
+  runtime:
+    name: nodejs24.x
+    memoryMB: 512
+    architecture: arm64
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
+  rovo:
+    tag: cguard
+    description: Clinical trial GCP deviation, CAPA, HIPAA Safe-Harbor, and 21 CFR
+      Part 11 ledger tools
+    keywords:
+      - capa
+      - gcp-deviation
+      - part11
+      - safe-harbor
+
+# ------------------------------------------------------------------------------
+# OAuth2 Scopes (Zero-Egress / Least-Privilege)
+# ------------------------------------------------------------------------------
+# Strictly internal Atlassian Cloud scopes: Teamwork Graph ingestion/querying,
+# Forge KVS/SQL storage, Jira work items/users, and Confluence Controlled SOP reads.
+# Deliberately omits `manage:jira-project` (uses project-scoped securitylevel lookups)
+# and any `external.fetch` permissions.
+permissions:
+  scopes:
+    # Teamwork Graph connector object lifecycle (`setObjects` / `deleteObjectsByProperties`).
+    - read:object:jira
+    - write:object:jira
+    - delete:object:jira
+
+    # `@forge/kvs` and `@forge/sql` app-scoped storage.
+    - storage:app
+
+    # User-context `requestTeamworkGraph()` GraphQL queries across external + Atlassian entities.
+    - read:graph:work-item:external
+    - read:graph:document:external
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+    - read:graph:user:atlassian
+    - read:graph:issue-remote-link:jira
+    - read:graph:project:jira
+
+    # Jira Cloud REST API scopes for issue inspection, transitions, quarantine security, and user/group lookup.
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+
+    # Confluence Cloud REST API scopes for Controlled SOP reads, space discovery, and demo SOP page setup.
+    - read:page:confluence
+    - read:space:confluence
+    - write:page:confluence
+
+# ------------------------------------------------------------------------------
+# Static Assets & Pure UI Kit Frontend Entrypoints
+# ------------------------------------------------------------------------------
+resources:
+  # Icons and the static anti-override system prompt for Rovo (`qa-officer-prompt.md`).
+  - key: assets
+    path: assets
+
+  # Five independent `@forge/react` `render: native` bundles compiled directly by Forge.
+  - key: frontend
+    path: src/frontend
+    entry:
+      issuePanel: issue-panel.jsx
+      adminPage: admin-page.jsx
+      realtimeBg: realtime-bg.jsx
+      portalPanel: portal-panel.jsx
+      sopByline: sop-byline.jsx
+
+# ------------------------------------------------------------------------------
+# Forge Modules
+# ------------------------------------------------------------------------------
+modules:
+  # TiDB-backed MySQL-compatible `@forge/sql` database anchored to Jira (ADR-0003).
+  sql:
+    - key: main
+      engine: mysql
+
+  # Teamwork Graph connector for ClinGuard's in-Forge Mock EDC/EHR Sandbox Virtual Source.
+  # Mirrors de-identified Deviation Event, EHR Build Validation, and External Clinical Summary
+  # objects without replicating external ACLs or running incremental delta tokens.
+  graph:connector:
+    - key: clinguard-edc-connector
+      name: ClinGuard EDC & EHR Sandbox
+      icons:
+        light: resource:assets;connector-light.svg
+        dark: resource:assets;connector-dark.svg
+      objectTypes:
+        - atlassian:work-item
+        - atlassian:document
+      capabilities:
+        replicatesPermissions: false
+        syncFidelity: mirror
+        supportsIncrementalSync: false
+      orchestration:
+        taskRunner:
+          function: taskRunnerFn
+      datasource:
+        formConfiguration:
+          instructions:
+            - Connect ClinGuard's in-Forge Clinical EDC & EHR Sandbox.
+          form:
+            - key: sandboxConfig
+              type: header
+              title: Sandbox Configuration
+              description: Select simulator mode for de-identified EDC/EHR ingestion.
+              properties:
+                - key: sandboxMode
+                  label: Sandbox Profile
+                  type: string
+                  isRequired: true
+          validateConnection:
+            function: validateConnectionFn
+        onConnectionChange:
+          function: onConnectionChangeFn
+
+  # Rovo QA Officer copilot bound to deterministic Safe-Harbor and Part 11 backend actions
+  # and constrained by the static prompt (`qa-officer-prompt.md`) never to override backend verdicts.
+  rovo:agent:
+    - key: clinguard-qa-officer
+      name: ClinGuard QA Officer
+      description: Clinical trial GCP deviation, Safe-Harbor, and 21 CFR Part 11 QA copilot.
+      icon: resource:assets;qa-officer-icon.svg
+      prompt: resource:assets;qa-officer-prompt.md
+      conversationStarters:
+        - Summarize Site-014 30-day mistakes, linked SOP, and draft a Note to
+          File
+        - Verify the 21 CFR Part 11 hash chain
+        - Classify a protocol deviation severity
+        - Draft a Safe-Harbor Note to File (NTF)
+      actions:
+        - classify-protocol-deviation
+        - check-site-capa-threshold
+        - verify-part11-chain
+        - generate-ntf-draft
+      followUpPrompt: Suggest checking tamper-proof approval history (21 CFR Part 11),
+        reviewing the linked procedure doc (Controlled SOP), or drafting an
+        inspection memo (Note to File) in plain English.
+
+  # Exposes the same four read-only compliance tools over Model Context Protocol (MCP).
+  rovo:mcp:
+    - key: clinguard-mcp
+      name: ClinGuard MCP
+      tools:
+        - classify-protocol-deviation
+        - check-site-capa-threshold
+        - verify-part11-chain
+        - generate-ntf-draft
+
+  # Four read-only (`actionVerb: GET`) Rovo/MCP actions; all responses are bounded <= 256 KB
+  # and sanitized by Safe-Harbor rules in `./src/rovo/*`.
+  action:
+    - key: classify-protocol-deviation
+      name: Classify Protocol Deviation
+      function: classifyDeviationFn
+      actionVerb: GET
+      description: Deterministically classify GCP deviation or EHR validation severity.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: false
+          description: Jira issue key to classify (falls back to active Jira context if
+            omitted).
+        deviationCategory:
+          title: Deviation Category
+          type: string
+          required: false
+          description: Closed-enum clinical deviation or EHR validation category code.
+        deviationSummary:
+          title: Deviation Summary
+          type: string
+          required: false
+          description: Short de-identified summary scanned by Safe-Harbor before
+            classification.
+    - key: check-site-capa-threshold
+      name: Check Site CAPA Threshold
+      function: checkSiteThresholdFn
+      actionVerb: GET
+      description: Query trailing 30-day deviation counts for a trial and site code.
+      inputs:
+        trialId:
+          title: Trial ID
+          type: string
+          required: true
+          description: Clinical trial identifier (e.g., ONC-302).
+        siteCode:
+          title: Site Code
+          type: string
+          required: true
+          description: Clinical trial site code (e.g., Site-014).
+        includeClosedCapas:
+          title: Include Closed CAPAs
+          type: boolean
+          required: false
+          description: Whether to include closed Major CAPA records in the response summary.
+    - key: verify-part11-chain
+      name: Verify Part 11 Chain
+      function: verifyPart11ChainFn
+      actionVerb: GET
+      description: Verify 21 CFR Part 11 SHA-256 hash chain and post-sign-off Jira drift.
+      inputs:
+        scope:
+          title: Scope
+          type: string
+          required: false
+          description: Verification scope (ISSUE or GLOBAL).
+        issueKey:
+          title: Issue Key
+          type: string
+          required: false
+          description: Jira issue key to verify when scope is ISSUE.
+    - key: generate-ntf-draft
+      name: Generate NTF Draft
+      function: generateNtfDraftFn
+      actionVerb: GET
+      description: Draft a Safe-Harbor Note to File against a Controlled SOP.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: false
+          description: Jira issue key for the NTF draft (falls back to active Jira context
+            if omitted).
+        ntfPurpose:
+          title: NTF Purpose
+          type: string
+          required: false
+          description: Purpose enum (DEVIATION_EXPLANATION, CAPA_ROOT_CAUSE, or
+            SITE_CORRECTIVE_SUMMARY).
+        additionalDeidentifiedContext:
+          title: Additional De-Identified Context
+          type: string
+          required: false
+          description: Optional de-identified context scanned by Safe-Harbor before
+            inclusion.
+
+  # Event-driven Jira issue scanner (PHI Quarantine + manual Protocol Deviation escalation)
+  # and Forge install/upgrade hook that enqueues SQL schema migrations.
+  trigger:
+    - key: jira-issue-events
+      function: jiraIssueTriggerFn
+      events:
+        - avi:jira:created:issue
+        - avi:jira:updated:issue
+        - avi:jira:commented:issue
+      # `ignoreSelf: true` prevents infinite trigger recursion when ClinGuard posts labels or comments.
+      filter:
+        ignoreSelf: true
+    - key: app-lifecycle-events
+      function: appLifecycleTriggerFn
+      events:
+        - avi:forge:installed:app
+        - avi:forge:upgraded:app
+
+  # Hourly scheduled CAPA SLA monitor enforcing 24h (IRB/SUP) and 72h (3-in-30) deadlines
+  # plus unsigned-closure detection.
+  scheduledTrigger:
+    - key: capa-sla-hourly-check
+      function: slaCheckFn
+      interval: hour
+
+  # Async `@forge/events` queue consumers separating slow or serialized writes from HTTP/trigger latency.
+  consumer:
+    # Evaluates 3-in-30 Minor thresholds, IRB-Reportable escalations, and EHR build validation gates.
+    - key: escalation-consumer
+      queue: escalation-queue
+      function: escalationConsumerFn
+
+    # Single-writer serialized queue (`concurrency.limit: 1`) maintaining the global Part 11 SHA-256 chain (ADR-0001).
+    - key: part11-ledger-consumer
+      queue: part11-ledger-queue
+      function: part11LedgerConsumerFn
+
+    # Serialized DDL migration runner (`concurrency.limit: 1`) executing TiDB schema creation.
+    - key: schema-migration-consumer
+      queue: schema-migration-queue
+      function: migrationConsumerFn
+
+  # ----------------------------------------------------------------------------
+  # Five Pure UI Kit (`render: native`) Frontend Surfaces (ADR-0004)
+  # ----------------------------------------------------------------------------
+
+  # Primary Jira work-item panel: progressive 2-step Electronic Signature workflow,
+  # Patient-Data Lock recovery, tamper-proof history check, and linked trial/SOP records.
+  jira:issuePanel:
+    - key: clinguard-issue-panel
+      title: ClinGuard Safety & Sign-Off
+      icon: resource:assets;qa-officer-icon.svg
+      render: native
+      resource: frontend/issuePanel
+      resolver:
+        function: issuePanelResolverFn
+
+  # Single-page Jira admin console using in-page UI Kit Tabs (no manifest subpages).
+  jira:adminPage:
+    - key: clinguard-admin-page
+      title: ClinGuard Clinical Compliance
+      layout: native
+      render: native
+      resource: frontend/adminPage
+      resolver:
+        function: adminPageResolverFn
+
+  # Also expose the same single-page console directly under Jira's main Apps sidebar.
+  jira:globalPage:
+    - key: clinguard-global-page
+      title: ClinGuard Clinical Compliance
+      icon: resource:assets;qa-officer-icon.svg
+      layout: native
+      render: native
+      resource: frontend/adminPage
+      resolver:
+        function: adminPageResolverFn
+
+  # Invisible issue-view background listener subscribing to `@forge/realtime` global digest channels (ADR-0002).
+  jira:issueViewBackgroundScript:
+    - key: clinguard-realtime-bg
+      render: native
+      resource: frontend/realtimeBg
+      resolver:
+        function: realtimeBgResolverFn
+
+  # Read-only JSM portal panel for HealthIT EHR Build Change validation status (omits Quarantine internals).
+  jiraServiceManagement:portalRequestDetailPanel:
+    - key: clinguard-portal-panel
+      title: ClinGuard Software Release Check (EHR)
+      render: native
+      resource: frontend/portalPanel
+      resolver:
+        function: portalPanelResolverFn
+
+  # Confluence Controlled SOP governance modal reading Confluence REST + user-context Teamwork Graph.
+  confluence:contentBylineItem:
+    - key: clinguard-sop-byline
+      title: Procedure Doc Status (Controlled SOP)
+      icon: resource:assets;qa-officer-icon.svg
+      render: native
+      resource: frontend/sopByline
+      resolver:
+        function: sopBylineResolverFn
+      viewportContainer: modal
+      viewportSize: large
+      contentPropertyKey: clinguard-sop-byline-props
+
+  # ----------------------------------------------------------------------------
+  # Forge Function Handler Bindings (`src/index.ts`)
+  # ------------------------------------------------------------------------------
+  # Background consumers, connector task runner, and hourly SLA sweeps get the
+  # maximum 900s Forge function timeout; interactive resolvers and actions keep default timeouts.
+  function:
+    - key: onConnectionChangeFn
+      handler: index.onConnectionChange
+    - key: validateConnectionFn
+      handler: index.validateConnection
+    - key: taskRunnerFn
+      handler: index.taskRunner
+      timeoutSeconds: 900
+    - key: classifyDeviationFn
+      handler: index.classifyDeviation
+    - key: checkSiteThresholdFn
+      handler: index.checkSiteThreshold
+    - key: verifyPart11ChainFn
+      handler: index.verifyPart11Chain
+    - key: generateNtfDraftFn
+      handler: index.generateNtfDraft
+    - key: jiraIssueTriggerFn
+      handler: index.jiraIssueTrigger
+    - key: appLifecycleTriggerFn
+      handler: index.appLifecycleTrigger
+    - key: slaCheckFn
+      handler: index.slaCheck
+      timeoutSeconds: 900
+    - key: escalationConsumerFn
+      handler: index.escalationConsumer
+      timeoutSeconds: 900
+    - key: part11LedgerConsumerFn
+      handler: index.part11LedgerConsumer
+      timeoutSeconds: 900
+    - key: migrationConsumerFn
+      handler: index.migrationConsumer
+      timeoutSeconds: 900
+    - key: issuePanelResolverFn
+      handler: index.issuePanelResolver
+    - key: adminPageResolverFn
+      handler: index.adminPageResolver
+    - key: realtimeBgResolverFn
+      handler: index.realtimeBgResolver
+    - key: portalPanelResolverFn
+      handler: index.portalPanelResolver
+    - key: sopBylineResolverFn
+      handler: index.sopBylineResolver
